@@ -12,9 +12,12 @@
 // ─────────────────────────────────────────────────────────────────────────────
 #include "raft/raft_log.h"
 #include "raft/raft_types.h"
+#include "raft/raft_wal.h"
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace aegis {
@@ -26,7 +29,8 @@ public:
              uint32_t            electionTimeoutMinMs = 150,
              uint32_t            electionTimeoutMaxMs = 300,
              uint32_t            heartbeatIntervalMs  = 50,
-             uint32_t            seed                 = 0);
+             uint32_t            seed                 = 0,
+             const std::string&  walDir               = "");
 
     // Advance time. Returns messages triggered by timeouts (heartbeat / election).
     std::vector<Message> tick(uint32_t ms);
@@ -64,6 +68,9 @@ public:
     // Drain entries that have been committed and applied.
     std::vector<LogEntry> takeApplied();
 
+    // Persist highest durably applied index to WAL (for crash recovery).
+    void markApplied(LogIndex index);
+
     // ── State queries ─────────────────────────────────────────────────────────
     NodeId   id()           const { return id_; }
     Term     currentTerm()  const { return currentTerm_; }
@@ -84,6 +91,7 @@ private:
     void becomeLeader();
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+    void persistMetadata();
     void resetElectionTimeout();
     bool isLogUpToDate(LogIndex lastIdx, Term lastTerm) const;
     size_t quorum() const { return (peers_.size() + 1) / 2 + 1; }
@@ -112,10 +120,11 @@ private:
     uint32_t electionTimeoutMaxMs_;
     uint32_t heartbeatIntervalMs_;
 
-    // ── Persistent state (would be flushed to WAL in M5) ─────────────────────
-    Term   currentTerm_{0};
-    NodeId votedFor_{kNone};
-    NodeId leaderId_{kNone};  // last leader heard from this term (volatile)
+    // ── Persistent state (flushed to RaftWAL when walDir is set) ─────────────
+    Term                     currentTerm_{0};
+    NodeId                   votedFor_{kNone};
+    NodeId                   leaderId_{kNone};  // last leader heard from this term (volatile)
+    std::unique_ptr<RaftWAL> raftWal_;
 
     // ── Volatile state ────────────────────────────────────────────────────────
     RaftRole role_{RaftRole::kFollower};

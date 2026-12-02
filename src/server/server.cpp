@@ -43,6 +43,7 @@ void Server::initGroups() {
         replica->groupId = g;
         replica->kv = std::make_unique<KvStore>();
 
+        std::string raftWalDir;
         if (!opts_.dataDir.empty()) {
             std::string groupDir = opts_.dataDir + "/node_" + std::to_string(opts_.nodeId) + "/g" + std::to_string(g);
             std::error_code ec;
@@ -62,6 +63,7 @@ void Server::initGroups() {
             }
 
             replica->wal = WalWriter::open(groupDir);
+            raftWalDir = groupDir + "/raft_wal";
         }
 
         // Preferred leader bias: group g prefers node g + 1
@@ -81,7 +83,8 @@ void Server::initGroups() {
             minElection,
             maxElection,
             50,
-            static_cast<uint32_t>(opts_.nodeId * 100 + g)
+            static_cast<uint32_t>(opts_.nodeId * 100 + g),
+            raftWalDir
         );
 
         groups_.push_back(std::move(replica));
@@ -249,6 +252,11 @@ void Server::applyLoop() {
                     it->second.set_value(res);
                     rep->waiters.erase(it);
                 }
+            }
+
+            if (!applied.empty()) {
+                std::lock_guard<std::mutex> lk(rep->mu);
+                rep->raft->markApplied(applied.back().index);
             }
 
             // Check snapshot compaction threshold

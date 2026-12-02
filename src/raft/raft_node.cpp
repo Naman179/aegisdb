@@ -17,7 +17,8 @@ RaftNode::RaftNode(NodeId id, std::vector<NodeId> peers,
                    uint32_t electionTimeoutMinMs,
                    uint32_t electionTimeoutMaxMs,
                    uint32_t heartbeatIntervalMs,
-                   uint32_t seed)
+                   uint32_t seed,
+                   const std::string& walDir)
     : id_(id)
     , peers_(std::move(peers))
     , electionTimeoutMinMs_(electionTimeoutMinMs)
@@ -26,11 +27,24 @@ RaftNode::RaftNode(NodeId id, std::vector<NodeId> peers,
     , rng_(seed ^ (static_cast<uint32_t>(id) * 2654435761u))
 {
     resetElectionTimeout();
+    if (!walDir.empty()) {
+        raftWal_ = std::make_unique<RaftWAL>(walDir, id_);
+        if (!raftWal_->restore(log_, currentTerm_, votedFor_, snapshotData_)) {
+            LOG_ERROR("Failed to restore Raft WAL for node %u", id_);
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+void RaftNode::persistMetadata() {
+    if (!raftWal_) return;
+    if (!raftWal_->saveMetadata(currentTerm_, votedFor_) || !raftWal_->sync()) {
+        LOG_ERROR("Failed to persist Raft metadata for node %u", id_);
+    }
+}
 
 void RaftNode::resetElectionTimeout() {
     std::uniform_int_distribution<uint32_t> dist(
@@ -56,14 +70,17 @@ void RaftNode::drainApplicable() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 void RaftNode::becomeFollower(Term term) {
+    bool metaChanged = false;
     if (term > currentTerm_) {
         currentTerm_ = term;
         votedFor_    = kNone;
         leaderId_    = kNone;
+        metaChanged  = true;
     }
     role_ = RaftRole::kFollower;
     pendingReads_.clear();  // unconfirmed reads must be retried on the new leader
     resetElectionTimeout();
+    if (metaChanged) persistMetadata();
 }
 
 // PreVote (Raft thesis §9.6): probe whether a real election could succeed
@@ -97,6 +114,7 @@ void RaftNode::becomeCandidate() {
     votesGranted_.clear();
     votesGranted_.insert(id_);
     resetElectionTimeout();
+    persistMetadata();
 
     LOG(LogLevel::INFO, "node %u starting election term %llu",
         id_, (unsigned long long)currentTerm_);
@@ -130,7 +148,14 @@ void RaftNode::becomeLeader() {
     // Append a no-op in the new term. Committing it commits every earlier
     // entry (Raft §5.4.2 / "Figure 8") and lets the leader learn the true
     // commit index before serving reads.
-    log_.append(currentTerm_, {}, /*noop=*/true);
+    LogIndex noopIdx = log_.append(currentTerm_, {}, /*noop=*/true);
+    if (raftWal_) {
+        const LogEntry* e = log_.entryAt(noopIdx);
+        if (e) {
+            raftWal_->append(*e);
+            raftWal_->sync();
+        }
+    }
     maybeAdvanceCommit();  // single-node cluster: own copy is already a quorum
 
     LOG(LogLevel::INFO, "node %u became LEADER term %llu",
@@ -298,6 +323,7 @@ void RaftNode::handleRequestVote(const Message& msg,
         votedFor_       = args.candidateId;
         rpl.voteGranted = true;
         resetElectionTimeout();
+        persistMetadata();
         LOG(LogLevel::INFO, "node %u voted for %u term %llu",
             id_, args.candidateId, (unsigned long long)args.term);
     }
@@ -352,7 +378,10 @@ void RaftNode::handleAppendEntries(const Message& msg,
     leaderId_ = args.leaderId;
     rpl.term  = currentTerm_;
 
-    if (!log_.tryAppend(args.prevLogIndex, args.prevLogTerm, args.entries)) {
+    LogIndex prevLast      = log_.lastIndex();
+    LogIndex truncatedFrom = 0;
+
+    if (!log_.tryAppend(args.prevLogIndex, args.prevLogTerm, args.entries, &truncatedFrom)) {
         rpl.success = false;
         if (args.prevLogIndex > log_.lastIndex()) {
             // Log too short: leader should resume right after our last entry.
@@ -366,6 +395,26 @@ void RaftNode::handleAppendEntries(const Message& msg,
         }
         pending_.push_back(Message{id_, msg.from, rpl});
         return;
+    }
+
+    if (raftWal_) {
+        bool walDirty = false;
+        if (truncatedFrom > 0) {
+            raftWal_->truncateFrom(truncatedFrom);
+            for (LogIndex i = truncatedFrom; i <= log_.lastIndex(); ++i) {
+                const LogEntry* e = log_.entryAt(i);
+                if (e) raftWal_->append(*e);
+            }
+            walDirty = true;
+        } else if (log_.lastIndex() > prevLast) {
+            LogIndex startIdx = std::max(prevLast + 1, log_.snapshotIndex() + 1);
+            for (LogIndex i = startIdx; i <= log_.lastIndex(); ++i) {
+                const LogEntry* e = log_.entryAt(i);
+                if (e) raftWal_->append(*e);
+            }
+            walDirty = true;
+        }
+        if (walDirty) raftWal_->sync();
     }
 
     // Only entries the leader has just verified match its log may be committed;
@@ -420,7 +469,14 @@ void RaftNode::handleAppendEntriesReply(const Message& msg,
 
 bool RaftNode::propose(std::vector<uint8_t> data) {
     if (!isLeader()) return false;
-    log_.append(currentTerm_, std::move(data));
+    LogIndex idx = log_.append(currentTerm_, std::move(data));
+    if (raftWal_) {
+        const LogEntry* e = log_.entryAt(idx);
+        if (e) {
+            raftWal_->append(*e);
+            raftWal_->sync();
+        }
+    }
     maybeAdvanceCommit();  // single-node cluster commits without any replies
     pending_.clear();
     broadcastAppendEntries();
@@ -430,6 +486,10 @@ bool RaftNode::propose(std::vector<uint8_t> data) {
 bool RaftNode::compact(LogIndex index, std::vector<uint8_t> snapshot) {
     if (!log_.compactTo(index)) return false;
     snapshotData_ = std::move(snapshot);
+    if (raftWal_) {
+        raftWal_->saveSnapshot(log_.snapshotIndex(), log_.snapshotTerm(), snapshotData_);
+        raftWal_->sync();
+    }
     return true;
 }
 
@@ -460,6 +520,10 @@ void RaftNode::handleInstallSnapshot(const Message& msg,
         snapshotData_      = args.data;
         installedSnapshot_ = InstalledSnapshot{args.lastIncludedIndex,
                                                args.lastIncludedTerm, args.data};
+        if (raftWal_) {
+            raftWal_->saveSnapshot(args.lastIncludedIndex, args.lastIncludedTerm, snapshotData_);
+            raftWal_->sync();
+        }
         rpl.lastIncludedIndex = args.lastIncludedIndex;
         LOG(LogLevel::INFO, "node %u installed snapshot through index %llu",
             id_, (unsigned long long)args.lastIncludedIndex);
@@ -521,6 +585,12 @@ std::vector<Message> RaftNode::takePending() {
 
 std::vector<LogEntry> RaftNode::takeApplied() {
     return std::move(applied_);
+}
+
+void RaftNode::markApplied(LogIndex index) {
+    if (!raftWal_ || index == 0) return;
+    raftWal_->saveApplied(index);
+    raftWal_->sync();
 }
 
 }  // namespace aegis
