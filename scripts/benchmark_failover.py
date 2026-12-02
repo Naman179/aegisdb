@@ -159,7 +159,7 @@ class LiveCluster:
             )
             subprocess.run(
                 [
-                    "docker", "run", "-d", "--rm",
+                    "docker", "run", "-d",
                     "--name", cname,
                     "--network", "host",
                     "--user", f"{os.getuid()}:{os.getgid()}",
@@ -176,6 +176,18 @@ class LiveCluster:
                 stderr=subprocess.DEVNULL,
             )
             self.containers[node_id] = cname
+
+    def dump_logs(self):
+        if self.kind == "docker":
+            for nid, cname in sorted(self.containers.items()):
+                res = subprocess.run(["docker", "logs", cname], capture_output=True, text=True)
+                print(f"[docker node {nid}] rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}", file=sys.stderr)
+        else:
+            for nid in range(1, 6):
+                lp = os.path.join(self.tmp_dir, f"node{nid}.log")
+                if os.path.isfile(lp):
+                    with open(lp, "r", errors="replace") as f:
+                        print(f"[local node {nid}] {f.read()[-500:]}", file=sys.stderr)
 
     def kill_node(self, node_id: int):
         if self.kind == "local":
@@ -257,6 +269,7 @@ def main():
             time.sleep(0.05)
 
         if g0_leader is None:
+            cluster.dump_logs()
             raise RuntimeError("Cluster failed to elect an initial leader for group 0")
 
         # Discover a key routed specifically to Group 0.

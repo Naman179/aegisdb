@@ -142,7 +142,7 @@ def main():
             subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(
                 [
-                    "docker", "run", "-d", "--rm",
+                    "docker", "run", "-d",
                     "--name", cname,
                     "--network", "host",
                     "--user", f"{os.getuid()}:{os.getgid()}",

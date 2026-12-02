@@ -10,6 +10,7 @@ WORKDIR /app
 COPY . .
 
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
     && cmake --build build -j$(nproc)
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────────────
