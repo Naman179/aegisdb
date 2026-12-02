@@ -28,9 +28,10 @@ target_link_libraries(aegisdb_kv PUBLIC aegisdb_common)
 add_library(aegisdb_raft STATIC
     raft/raft_log.cpp
     raft/raft_node.cpp
+    raft/raft_wal.cpp
 )
 target_include_directories(aegisdb_raft PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(aegisdb_raft PUBLIC aegisdb_common)
+target_link_libraries(aegisdb_raft PUBLIC aegisdb_common aegisdb_wal)
 
 # ── Milestone 9: Consistent-hash ring ─────────────────────────────────────────
 add_library(aegisdb_shard STATIC

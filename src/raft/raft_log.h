@@ -24,8 +24,17 @@ public:
     // Try to append `entries` after prevLogIndex/prevLogTerm.
     // Returns false (log mismatch) without modifying the log on failure.
     // Entries already covered by the snapshot are skipped.
+    // If `truncatedFrom` is non-null, sets *truncatedFrom to the first
+    // truncated index (or 0 if no existing entry conflicted).
     bool tryAppend(LogIndex prevLogIndex, Term prevLogTerm,
-                   const std::vector<LogEntry>& entries);
+                   const std::vector<LogEntry>& entries,
+                   LogIndex* truncatedFrom = nullptr);
+
+    // ── Recovery / truncation helpers ─────────────────────────────────────────
+    void reset();
+    void truncateFrom(LogIndex fromIndex);
+    void restoreEntry(LogEntry entry);
+    void setRestoredApplied(LogIndex idx);
 
     // ── Accessors ─────────────────────────────────────────────────────────────
     LogIndex lastIndex() const;

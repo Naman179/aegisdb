@@ -23,7 +23,10 @@ LogIndex RaftLog::append(Term term, std::vector<uint8_t> data, bool noop) {
 // ── Follower: conditional append (Raft §5.3) ─────────────────────────────────
 
 bool RaftLog::tryAppend(LogIndex prevLogIndex, Term prevLogTerm,
-                        const std::vector<LogEntry>& entries) {
+                        const std::vector<LogEntry>& entries,
+                        LogIndex* truncatedFrom) {
+    if (truncatedFrom) *truncatedFrom = 0;
+
     size_t skip = 0;
     if (prevLogIndex < base_) {
         // The leader is probing inside a prefix we have already compacted.
@@ -43,6 +46,9 @@ bool RaftLog::tryAppend(LogIndex prevLogIndex, Term prevLogTerm,
         if (inLog(writeAt)) {
             if (entries_[pos(writeAt)].term != e.term) {
                 // Conflicting entry – truncate from here onwards.
+                if (truncatedFrom && *truncatedFrom == 0) {
+                    *truncatedFrom = writeAt;
+                }
                 entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(pos(writeAt)),
                                entries_.end());
                 entries_.push_back(e);
@@ -53,6 +59,42 @@ bool RaftLog::tryAppend(LogIndex prevLogIndex, Term prevLogTerm,
         }
     }
     return true;
+}
+
+void RaftLog::reset() {
+    entries_.clear();
+    entries_.push_back(LogEntry{0, 0, {}});
+    base_        = 0;
+    commitIndex_ = 0;
+    lastApplied_ = 0;
+}
+
+void RaftLog::truncateFrom(LogIndex fromIndex) {
+    if (fromIndex <= base_ || !inLog(fromIndex)) return;
+    entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(pos(fromIndex)),
+                   entries_.end());
+    if (commitIndex_ > lastIndex()) {
+        commitIndex_ = lastIndex();
+    }
+    if (lastApplied_ > commitIndex_) {
+        lastApplied_ = commitIndex_;
+    }
+}
+
+void RaftLog::restoreEntry(LogEntry entry) {
+    if (entry.index <= base_) return;
+    if (entry.index <= lastIndex()) {
+        truncateFrom(entry.index);
+    }
+    if (entry.index == lastIndex() + 1) {
+        entries_.push_back(std::move(entry));
+    }
+}
+
+void RaftLog::setRestoredApplied(LogIndex idx) {
+    LogIndex clamped = std::min(idx, lastIndex());
+    if (clamped > commitIndex_) commitIndex_ = clamped;
+    if (clamped > lastApplied_) lastApplied_ = clamped;
 }
 
 // ── Accessors ─────────────────────────────────────────────────────────────────
